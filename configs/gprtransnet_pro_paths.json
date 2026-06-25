@@ -1,0 +1,9 @@
+{
+  "source_project": "/home/xsq/xsqdaima/my_project/my_git/gprinvnet1",
+  "data_root": "/home/xsq/xsqdaima/my_project/my_git/gprinvnet1/my_data/my_tomo_data9",
+  "train_root": "/home/xsq/xsqdaima/my_project/my_git/gprinvnet1/my_data/my_tomo_data9/train",
+  "valid_root": "/home/xsq/xsqdaima/my_project/my_git/gprinvnet1/my_data/my_tomo_data9/valid",
+  "test_root": "/home/xsq/xsqdaima/my_project/my_git/gprinvnet1/my_data/my_tomo_data9/valid",
+  "test_root_note": "No independent test split is available yet; labeled test/inference temporarily reuses valid_root.",
+  "python": "/home/xsq/miniconda3/envs/gprinvnet/bin/python"
+}
