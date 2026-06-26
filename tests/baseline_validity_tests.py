@@ -8,12 +8,14 @@ import numpy as np
 import scipy.io as sio
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from models import GPRTransNetPro
+from reconstruction_losses import EpsReconstructionLoss
 
 
 def shape_text(tensor):
@@ -99,6 +101,21 @@ def test_dynamic_decoder_steps():
             )
 
 
+def test_eps_reconstruction_loss():
+    torch.manual_seed(669)
+    pred = torch.rand(2, 1, 90, 99)
+    true = torch.rand(2, 1, 90, 99)
+    loss_fn = EpsReconstructionLoss()
+    losses = loss_fn(pred, true)
+    assert set(losses.keys()) == {"loss_eps", "loss_eps_mse", "loss_eps_msssim"}
+    assert torch.allclose(losses["loss_eps_mse"], F.mse_loss(pred, true), atol=1e-7)
+    assert torch.allclose(losses["loss_eps"], losses["loss_eps_mse"] + losses["loss_eps_msssim"], atol=1e-7)
+    assert "loss_block" not in losses
+    assert "loss_k" not in losses
+    assert "loss_horizontal" not in losses
+    print("eps_reconstruction_loss MSE_plus_1_minus_MSSSIM baseline_only ok")
+
+
 def test_observe_only_inference_entry():
     torch.manual_seed(668)
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -153,12 +170,27 @@ def test_observe_only_inference_entry():
         metrics_path = metrics_paths[0]
         assert os.path.exists(os.path.join(os.path.dirname(metrics_path), "summary_metrics.csv"))
         assert os.path.exists(os.path.join(os.path.dirname(metrics_path), "summary_metrics.json"))
+        run_output_dir = os.path.dirname(metrics_path)
         with open(metrics_path, newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         assert len(rows) == 1
         assert rows[0]["label_path"] == ""
         assert rows[0]["mse"] == ""
         assert rows[0]["pred_shape"] == "[1, 90, 7]"
+        assert rows[0]["case_name"] == "case_00001"
+        assert rows[0]["sample_id"] == "sample_00001"
+        assert rows[0]["predict_mat_path"].endswith(os.path.join("predict_mat", "case_00001", "sample_00001.mat"))
+        assert os.path.exists(rows[0]["predict_mat_path"])
+        assert rows[0]["truth_mat_path"] == ""
+        assert rows[0]["figure_path"].endswith(os.path.join("figures", "case_00001", "sample_00001.png"))
+        assert os.path.exists(rows[0]["figure_path"])
+        assert os.path.exists(os.path.join(os.path.dirname(rows[0]["figure_path"]), "sample_00001_render_metadata.json"))
+        forbidden = ["error", "abs_error", "diff"]
+        for root, _dirs, files in os.walk(os.path.join(run_output_dir, "figures")):
+            for name in files:
+                lowered = name.lower()
+                assert all(token not in lowered for token in forbidden)
+                assert lowered not in {"pred_eps.png", "true_eps.png", "pred_compactness.png", "true_compactness.png"}
         print("observe_only_inference no_model1_required pred_shape=1x90x7 ok")
 
 
@@ -168,6 +200,7 @@ def main():
     assert_architecture(model)
     test_label_leakage_and_attention()
     test_dynamic_decoder_steps()
+    test_eps_reconstruction_loss()
     test_observe_only_inference_entry()
 
 

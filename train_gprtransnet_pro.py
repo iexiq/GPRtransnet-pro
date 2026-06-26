@@ -8,11 +8,11 @@ from datetime import datetime
 
 import numpy as np
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader
 
 import tomo_dataset as dataset
 from models import GPRTransNetPro
+from reconstruction_losses import EpsReconstructionLoss
 
 
 SOURCE_ROOT = "/home/xsq/xsqdaima/my_project/my_git/gprinvnet1"
@@ -123,7 +123,12 @@ def make_loader(root, case_filter, flip, batch_size, num_workers, shuffle):
 def run_epoch(loader, model, criterion, optimizer, device, teacher_forcing_ratio, max_steps=0):
     is_train = optimizer is not None
     model.train(is_train)
-    total_loss = 0.0
+    totals = {
+        "loss_total": 0.0,
+        "loss_eps": 0.0,
+        "loss_eps_mse": 0.0,
+        "loss_eps_msssim": 0.0,
+    }
     total_count = 0
 
     for step, (observe, geology, *_rest) in enumerate(loader):
@@ -141,7 +146,8 @@ def run_epoch(loader, model, criterion, optimizer, device, teacher_forcing_ratio
                 teacher_forcing_ratio=teacher_forcing_ratio,
                 max_decode_steps=geology.shape[-1],
             )
-            loss = criterion(pred, geology)
+            losses = criterion(pred, geology)
+            loss = losses["loss_eps"]
             loss.backward()
             optimizer.step()
         else:
@@ -152,14 +158,17 @@ def run_epoch(loader, model, criterion, optimizer, device, teacher_forcing_ratio
                     teacher_forcing_ratio=0.0,
                     max_decode_steps=geology.shape[-1],
                 )
-                loss = criterion(pred, geology)
+                losses = criterion(pred, geology)
+                loss = losses["loss_eps"]
 
-        total_loss += float(loss.item()) * observe.size(0)
+        losses["loss_total"] = loss
+        for key in ["loss_total", "loss_eps", "loss_eps_mse", "loss_eps_msssim"]:
+            totals[key] += float(losses[key].item()) * observe.size(0)
         total_count += observe.size(0)
         if max_steps and step + 1 >= max_steps:
             break
 
-    return total_loss / max(total_count, 1)
+    return {key: value / max(total_count, 1) for key, value in totals.items()}
 
 
 def main():
@@ -200,7 +209,7 @@ def main():
         scan_length=shape_info["scan_length"],
         output_depth=shape_info["output_depth"],
     ).to(device)
-    criterion = nn.MSELoss()
+    criterion = EpsReconstructionLoss().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + socket.gethostname()
@@ -213,7 +222,7 @@ def main():
                 "shape_info": shape_info,
                 "alignment_status": alignment_status,
                 "model_config": model.config,
-                "loss": "MSE on normalized dielectric constant only",
+                "loss": "loss_eps = MSE(eps_pred, eps_true) + (1 - MSSSIM(eps_pred, eps_true)) on normalized epsilon",
             },
             handle,
             indent=2,
@@ -222,7 +231,7 @@ def main():
     best_valid = float("inf")
     for epoch in range(args.epochs):
         t0 = time.time()
-        train_loss = run_epoch(
+        train_metrics = run_epoch(
             train_loader,
             model,
             criterion,
@@ -231,7 +240,7 @@ def main():
             args.teacher_forcing_ratio,
             max_steps=args.max_train_steps,
         )
-        valid_loss = run_epoch(
+        valid_metrics = run_epoch(
             valid_loader,
             model,
             criterion,
@@ -243,7 +252,14 @@ def main():
         elapsed = time.time() - t0
         print(
             f"epoch={epoch + 1}/{args.epochs} "
-            f"train_mse={train_loss:.8f} valid_mse={valid_loss:.8f} "
+            f"train_total={train_metrics['loss_total']:.8f} "
+            f"valid_total={valid_metrics['loss_total']:.8f} "
+            f"train_eps={train_metrics['loss_eps']:.8f} "
+            f"valid_eps={valid_metrics['loss_eps']:.8f} "
+            f"train_mse={train_metrics['loss_eps_mse']:.8f} "
+            f"valid_mse={valid_metrics['loss_eps_mse']:.8f} "
+            f"train_msssim={train_metrics['loss_eps_msssim']:.8f} "
+            f"valid_msssim={valid_metrics['loss_eps_msssim']:.8f} "
             f"time={elapsed:.1f}s"
         )
         checkpoint = {
@@ -255,8 +271,8 @@ def main():
             "alignment_status": alignment_status,
         }
         torch.save(checkpoint, os.path.join(run_dir, "last_checkpoint.pth.tar"))
-        if valid_loss < best_valid:
-            best_valid = valid_loss
+        if valid_metrics["loss_total"] < best_valid:
+            best_valid = valid_metrics["loss_total"]
             torch.save(checkpoint, os.path.join(run_dir, "best_mse_checkpoint.pth.tar"))
 
     print(f"saved run to {run_dir}")

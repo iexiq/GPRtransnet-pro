@@ -229,3 +229,28 @@ To replace the autoregressive decoder with a parallel decoder, edit:
 
 The current crop aligns the 99 A-scans with MATLAB `model1` columns 12:110 for
 strict one-A-scan-to-one-label-column training.
+## Loss and Inference Output Notes
+
+Server-side audit of the original fixed-size `/home/xsq/xsqdaima/my_project/my_git/gprinvnet1` code confirmed that `MSSSIM` participates in training. In this sequence-to-sequence GPRTransNet-Pro baseline, the dielectric reconstruction loss is therefore:
+
+`L_total = L_eps = MSE(eps_pred, eps_true) + (1 - MSSSIM(eps_pred, eps_true))`
+
+Both `eps_pred` and `eps_true` are normalized dielectric maps with shape `[B, 1, H, W]`. The fixed-size vanilla term `0.05 * correlation_loss(bscan_feat, predict)` is not migrated because the sequence model does not expose an exactly equivalent `bscan_feat` feature-map interface.
+
+The current dataset alignment is one-to-one: 99 A-scans correspond to 99 dielectric columns. The redundant leftmost column from the original 100-column label has been removed; this project does not use 100-column labels, resize, interpolation, or zero padding.
+
+Inference writes a separate output directory for every run:
+
+`predictions/gprtransnet_pro/<checkpoint_run_name>/<test_name>_<timestamp>/`
+
+Each output directory contains `summary_metrics.csv`, `summary_metrics.json`, `metrics_per_sample.csv`, `failed_samples.csv`, `predict_mat/`, `truth_mat/`, and `figures/`. Per-sample prediction `.mat` files save `pred_eps`, optional `mse`, paths, shape, checkpoint, test root, index, case name, and sample id. Truth `.mat` files are written only when labels are available. For labeled samples, prediction and truth of the same physical quantity share the same `vmin/vmax` inside the overview figure.
+
+Current inference output mirrors the source dataset case/sample structure:
+
+`predict_mat/<case_name>/<sample_id>.mat`
+
+`truth_mat/<case_name>/<sample_id>.mat`
+
+`figures/<case_name>/<sample_id>.png`
+
+File names do not include an index prefix; formats such as `00013_hill_1_674.mat` are not used. Each successful sample has at most one overview figure. The overview figure contains the original B-Scan, the label when available, and the prediction in the same PNG. It does not save separate `pred_eps.png` / `true_eps.png` files and does not save error, abs-error, or diff figures. Use `--save-figures N` to control how many overview figures are written; `--save-images` remains only as a compatibility alias.

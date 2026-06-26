@@ -4,13 +4,19 @@ import scipy.stats as st
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torchvision.utils as vutils
+try:
+    import torchvision.utils as vutils
+except Exception:
+    vutils = None
 import scipy.io as sio
 from skimage import feature
 
 # from IPython.core import debugger
 # debug = debugger.Pdb().set_trace
-import matplotlib.pyplot as plt
+try:
+    import matplotlib.pyplot as plt
+except Exception:
+    plt = None
 
 def save_visual_comparison(observe, prior, target, predict, save_path, index):
     """
@@ -561,4 +567,3 @@ def compactness_from_epsilon_truth(epsilon_truth_norm: torch.Tensor, K0: float =
     sqrt_eps = torch.sqrt(torch.clamp(eps, min=1e-6))
     C = (sqrt_eps - 1.0) * K0
     return torch.clamp(C / 100.0, min=0.0, max=1.0)
-

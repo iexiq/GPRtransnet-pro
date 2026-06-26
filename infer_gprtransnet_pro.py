@@ -11,7 +11,11 @@ from torch.utils.data import DataLoader
 from inference_outputs import (
     build_inference_output_dir,
     build_summary,
+    case_sample_paths,
+    ensure_output_tree,
     metrics_file_paths,
+    sample_identity,
+    save_overview_figure,
     write_csv,
     write_summary_files,
 )
@@ -36,8 +40,19 @@ MIN_EPS = 0.0
 MAX_EPS = 17.0
 MIN_OBS = -0.06
 MAX_OBS = 0.02
-METRICS_FIELDNAMES = ["index", "data_path", "label_path", "mse", "pred_shape"]
-FAILED_FIELDNAMES = ["index", "data_path", "expected_label_path", "error"]
+METRICS_FIELDNAMES = [
+    "index",
+    "case_name",
+    "sample_id",
+    "data_path",
+    "label_path",
+    "predict_mat_path",
+    "truth_mat_path",
+    "figure_path",
+    "mse",
+    "pred_shape",
+]
+FAILED_FIELDNAMES = ["index", "case_name", "sample_id", "data_path", "expected_label_path", "error"]
 
 
 class ObserveOnlyDataset(Dataset):
@@ -117,12 +132,32 @@ def parse_args():
         action="store_true",
         help="Also load model1 labels for MSE reporting. Labels are not passed to model forward.",
     )
-    parser.add_argument("--save-mat", action="store_true")
+    parser.add_argument(
+        "--save-mat",
+        nargs="?",
+        const=1,
+        default=1,
+        type=int,
+        choices=[0, 1],
+        help="Save per-sample .mat files. Default 1; use --save-mat 0 to disable.",
+    )
+    parser.add_argument("--save-figures", type=int, default=20, help="Save overview PNG figures for first N successful samples.")
+    parser.add_argument("--save-images", dest="save_figures", type=int, help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
 def denorm_eps(eps_norm):
     return eps_norm * (MAX_EPS - MIN_EPS) + MIN_EPS
+
+
+def load_bscan(observe_path):
+    mat_data = dataset.mat_loader(observe_path)
+    if mat_data is None or "E_obs" not in mat_data:
+        raise RuntimeError(f"Cannot find E_obs in observe file: {observe_path}")
+    bscan = np.asarray(mat_data["E_obs"], dtype=np.float32)
+    if bscan.shape[0] == 1200 and bscan.shape[1] == 99:
+        bscan = bscan.T
+    return bscan
 
 
 def expected_label_path(observe_path):
@@ -169,6 +204,7 @@ def main():
     output_dir = build_inference_output_dir(args.output_dir, args.ckpt, args.test_root)
     os.makedirs(output_dir, exist_ok=True)
     output_paths = metrics_file_paths(output_dir)
+    ensure_output_tree(output_paths)
 
     ckpt = torch.load(args.ckpt, map_location="cpu")
     model = GPRTransNetPro(**ckpt["model_config"]).to(device)
@@ -217,9 +253,12 @@ def main():
                                 f"label shape={tuple(label.shape)}"
                             )
                     except Exception as exc:
+                        case_name, sample_id = sample_identity(global_idx, observe_path)
                         failed_rows.append(
                             {
                                 "index": global_idx,
+                                "case_name": case_name,
+                                "sample_id": sample_id,
                                 "data_path": observe_path,
                                 "expected_label_path": label_path,
                                 "error": str(exc),
@@ -256,9 +295,12 @@ def main():
             if geology is not None:
                 if tuple(pred.shape) != tuple(geology.shape):
                     for idx, observe_path in enumerate(observe_paths):
+                        case_name, sample_id = sample_identity(global_indices[idx], observe_path)
                         failed_rows.append(
                             {
                                 "index": global_indices[idx],
+                                "case_name": case_name,
+                                "sample_id": sample_id,
                                 "data_path": observe_path,
                                 "expected_label_path": geology_paths[idx],
                                 "error": (
@@ -270,40 +312,97 @@ def main():
                     continue
                 sample_mse = ((pred - geology) ** 2).mean(dim=(1, 2, 3))
                 mse_batch = [float(value.item()) for value in sample_mse]
+                true_eps_np = denorm_eps(geology).cpu().numpy()
             else:
                 mse_batch = [None] * observe.size(0)
+                true_eps_np = None
 
             pred_np = pred.cpu().numpy()
             pred_eps_np = denorm_eps(pred).cpu().numpy()
 
             for idx in range(observe.size(0)):
-                base = os.path.splitext(os.path.basename(observe_paths[idx]))[0]
+                case_name, sample_id = sample_identity(global_indices[idx], observe_paths[idx])
+                paths = case_sample_paths(output_paths, case_name, sample_id)
                 mse_value = mse_batch[idx]
                 if mse_value is not None:
                     mse_values.append(mse_value)
+                predict_mat_path = ""
+                truth_mat_path = ""
+                if int(args.save_mat):
+                    os.makedirs(paths["predict_case_dir"], exist_ok=True)
+                    predict_mat_path = paths["predict_mat_path"]
+                    predict_payload = {
+                        "pred_eps": np.asarray(pred_eps_np[idx, 0]),
+                        "mse": np.asarray([] if mse_value is None else mse_value),
+                        "data_path": observe_paths[idx],
+                        "label_path": geology_paths[idx],
+                        "bscan_path": observe_paths[idx],
+                        "pred_shape": np.asarray(pred_np[idx].shape),
+                        "test_root": args.test_root,
+                        "checkpoint": args.ckpt,
+                        "sample_index": int(global_indices[idx]),
+                        "case_name": case_name,
+                        "sample_id": sample_id,
+                    }
+                    sio.savemat(predict_mat_path, predict_payload)
+                    if true_eps_np is not None:
+                        os.makedirs(paths["truth_case_dir"], exist_ok=True)
+                        truth_mat_path = paths["truth_mat_path"]
+                        sio.savemat(
+                            truth_mat_path,
+                            {
+                                "true_eps": np.asarray(true_eps_np[idx, 0]),
+                                "data_path": observe_paths[idx],
+                                "label_path": geology_paths[idx],
+                                "case_name": case_name,
+                                "sample_id": sample_id,
+                            },
+                        )
+
+                figure_path = ""
+                if int(args.save_figures) > 0 and len(rows) < int(args.save_figures):
+                    try:
+                        bscan = load_bscan(observe_paths[idx])
+                    except Exception:
+                        bscan = observe[idx, 0].detach().cpu().numpy()
+                    save_overview_figure(
+                        figure_path=paths["figure_path"],
+                        metadata_path=paths["figure_metadata_path"],
+                        bscan=bscan,
+                        index=global_indices[idx],
+                        case_name=case_name,
+                        sample_id=sample_id,
+                        eps_pred=np.asarray(pred_eps_np[idx, 0]),
+                        eps_true=None if true_eps_np is None else np.asarray(true_eps_np[idx, 0]),
+                        mse=mse_value,
+                    )
+                    figure_path = paths["figure_path"]
                 rows.append(
                     {
                         "index": global_indices[idx],
+                        "case_name": case_name,
+                        "sample_id": sample_id,
                         "data_path": observe_paths[idx],
                         "label_path": geology_paths[idx],
+                        "predict_mat_path": predict_mat_path,
+                        "truth_mat_path": truth_mat_path,
+                        "figure_path": figure_path,
                         "mse": mse_value,
                         "pred_shape": list(pred_np[idx].shape),
                     }
                 )
-                if args.save_mat:
-                    out_path = os.path.join(output_dir, f"{base}_pred.mat")
-                    sio.savemat(
-                        out_path,
-                        {
-                            "predict_eps_norm": np.asarray(pred_np[idx, 0]),
-                            "predict_eps": np.asarray(pred_eps_np[idx, 0]),
-                            "source_observe_path": observe_paths[idx],
-                        },
-                    )
 
     write_csv(output_paths["metrics_per_sample"], METRICS_FIELDNAMES, rows)
     write_csv(output_paths["failed_samples"], FAILED_FIELDNAMES, failed_rows)
-    summary = build_summary(args, decoder_steps_record, mse_values, len(rows), len(failed_rows))
+    summary = build_summary(
+        args,
+        output_dir,
+        decoder_steps_record,
+        mse_values,
+        seen_count,
+        len(rows),
+        len(failed_rows),
+    )
     write_summary_files(
         output_paths,
         summary,
@@ -311,7 +410,7 @@ def main():
         extra_config={
             "model_config": ckpt.get("model_config", {}),
             "loss_config": {
-                "loss_total": "MSE(eps_pred, eps_true)",
+                "loss_total": "MSE(eps_pred, eps_true) + (1 - MSSSIM(eps_pred, eps_true))",
                 "lambda_eps": 1.0,
             },
         },
